@@ -40,6 +40,27 @@ const verifyLate=(env:ProxyEnv)=>typeof env.VERIFY_LATE==='string'&&['1','on','t
 // 4.1s (Oct-29 baseline, headerCustom SEND_BURST_POLL_MS rationale); 750ms
 // lands ~5 probes across it instead of burning exponential client backoffs.
 const VERIFY_LATE_POLL_MS=750;
+// Late-verify poll backoff ceiling (ms): 3 doublings of the 750ms base, so a
+// default-budget pass probes at ~0.75s/1.5s/3s/6s (4+ probes inside 12s)
+// instead of hammering a fixed cadence while the platform commits (FLK-18).
+const VERIFY_LATE_POLL_MAX_MS=6000;
+// Late-verify poll jitter ratio (downward-only): each sleep sheds up to 25%
+// uniformly, so post-outage isolates desynchronize without ever probing less
+// often than the unforgiving cadence. Origin: equal-jitter guidance (AWS
+// Builders Library: timeouts, retries, and backoff with jitter).
+const VERIFY_LATE_POLL_JITTER_RATIO=0.25;
+// Inline agent race budget (ms): verify -> agentcode -> submit measures
+// ~9-11s live, so 25s keeps the race while bounding the held response.
+// Origin: pre-existing merged_timeout literal in #agentEcho.
+const INLINE_RACE_MS=25000;
+// Alarm-retry backoff shape (FLK-17): exponential base/cap/shift are the
+// pre-existing alarm literals; the jitter ratio sheds up to 25% uniformly
+// (downward-only) so routes recovering from a shared outage do not retry in
+// lockstep. Origin: same equal-jitter guidance as the verify-late poll.
+const ALARM_RETRY_BASE_MS=2000;
+const ALARM_RETRY_CAP_MS=300000;
+const ALARM_RETRY_MAX_SHIFT=8;
+const ALARM_RETRY_JITTER_RATIO=0.25;
 // Late-verify poll budget default (ms): ~3x the 4.1s visibility-lag p50 so
 // short-transient proofs (session_pending, transcript_mismatch) resolve
 // inside one alarm pass; exhaustion requeues through the normal backoff.
@@ -53,6 +74,11 @@ const verifyLateBudgetMs=(env:ProxyEnv):number=>{
 // is deliberately absent: routing binds minutes after session create, so it
 // requeues WITHOUT agent spend. Anything else non-verified is permanent.
 const VERIFY_LATE_SHORT_TRANSIENT=new Set(['session_pending','transcript_mismatch']);
+// Terminal verify-attempt failures (FLK-07): the proof RPC threw before any
+// verdict, but for a cause that cannot heal on retry (misconfigured caller
+// key / org binding, revoked grant). These return promptly as terminal
+// instead of burning the poll budget; every other throw stays transient.
+const VERIFY_LATE_TERMINAL_ATTEMPT=new Set(['rpc_caller_key_not_configured','rpc_org_not_configured','rpc_unauthorized']);
 const sleep=(ms:number)=>new Promise<void>(done=>setTimeout(done,ms));
 type Turn={conversationId:string;messageId:string;text:string;channelId?:string;orgId?:string;linked?:Record<string,string>;
   /** Verify-late marker + visitor reference (sealed at accept when late):
@@ -118,6 +144,10 @@ const VISITOR_MAX_AGE_MS=28800000;
 // only when less than this remains, so steady 2.5s polling costs ~1 write
 // per 20 min per visitor instead of 24/min.
 const VISITOR_REFRESH_THRESHOLD_MS=600000;
+// Visitor expiry-sweep throttle (ms): the sweep is GC-only (every read
+// filters expires_at live), so running it at most once per minute is
+// invisible. Origin: matches the minute-bucket rate-sweep granularity.
+const VISITOR_SWEEP_MIN_MS=60000;
 // Optional browser-client version tag (LWC ECHO_CLIENT_VERSION) so cached
 // bundle versions stay identifiable in request payloads. Accepted and
 // ignored everywhere: old clients omit it, mistyped values 400 like any
@@ -170,7 +200,10 @@ const TERMINAL_ALARM_CAUSES=new Set(['missing_encrypted_turn','invalid_proxy_env
   'rpc_caller_key_not_configured','rpc_org_not_configured',
   // Verify-late permanent proof failure: the sealed turn's visitor text is
   // not service truth (forged or rotated), so no retry can ever submit it.
-  'verify_rejected']);
+  'verify_rejected',
+  // Verify-late terminal attempt failure (FLK-07): the proof RPC itself is
+  // misconfigured/unauthorized, so no backoff pass can ever prove the turn.
+  'verify_auth_failed']);
 // Attempt budget for transient failures. Backoff (2s doubling from row
 // attempts) hits the 5min cap at attempt 8, so 30 attempts span ~2h
 // wall-clock: a 30min SF outage consumes ~12 attempts, leaving 2.5x margin,
@@ -239,6 +272,16 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // positives latch durably anyway). Resident-memory only: eviction drops to
   // live reads, never to wrong answers.
   #handoffCache=new Map<string,{reason:HandoffReason|null;at:number}>();
+  // COST-20: per-isolate DDL/sweep state. CREATE TABLE IF NOT EXISTS and the
+  // visitor ALTER-migration run once per isolate (SQLite DDL is otherwise
+  // re-parsed on every request); expiry sweeps are GC-only (reads filter
+  // live rows themselves) and run at most once per minute bucket.
+  #rateTablesReady=false;
+  #rateSweepMinute=-1;
+  #visitorTablesReady=false;
+  #visitorSweepAt=0;
+  #requestRateReady=false;
+  #requestRateSweepMinute=-1;
   #initialize():void {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,state TEXT NOT NULL,payload TEXT,request_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL,created_at INTEGER NOT NULL,error TEXT)`);
     this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS events_due ON events(state,next_at)');
@@ -381,8 +424,11 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // must reject with rate_limited.
   async #browserRateGate(config:Registration,request:Request|null,path:string,now:number):Promise<boolean>{
     const sql=this.ctx.storage.sql;
-    sql.exec('CREATE TABLE IF NOT EXISTS browser_rate(minute INTEGER PRIMARY KEY,count INTEGER NOT NULL)');
-    sql.exec('CREATE TABLE IF NOT EXISTS browser_ip_rate(minute INTEGER NOT NULL,ip_hash TEXT NOT NULL,endpoint TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(minute,ip_hash,endpoint))');
+    if(!this.#rateTablesReady){
+      sql.exec('CREATE TABLE IF NOT EXISTS browser_rate(minute INTEGER PRIMARY KEY,count INTEGER NOT NULL)');
+      sql.exec('CREATE TABLE IF NOT EXISTS browser_ip_rate(minute INTEGER NOT NULL,ip_hash TEXT NOT NULL,endpoint TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(minute,ip_hash,endpoint))');
+      this.#rateTablesReady=true;
+    }
     const minute=rateMinute(now);
     const clientIp=request?normalizeClientIp(request.headers.get('CF-Connecting-IP')):null;
     if(clientIp){
@@ -393,9 +439,14 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         if(ipCount>limit)return false;
       }
     }
-    sql.exec('DELETE FROM browser_ip_rate WHERE minute<?',minute);
     const rate=sql.exec<{count:number}>('INSERT INTO browser_rate(minute,count) VALUES(?,1) ON CONFLICT(minute) DO UPDATE SET count=count+1 RETURNING count',minute).one().count;
-    sql.exec('DELETE FROM browser_rate WHERE minute<?',minute);
+    // Sweeps only remove older buckets, so one pass per minute bucket is
+    // exhaustive; skipping within the same bucket is a proven no-op.
+    if(this.#rateSweepMinute!==minute){
+      sql.exec('DELETE FROM browser_ip_rate WHERE minute<?',minute);
+      sql.exec('DELETE FROM browser_rate WHERE minute<?',minute);
+      this.#rateSweepMinute=minute;
+    }
     return rate<=600;
   }
   // Sliding TTL for authenticated visitor hits (POST /sync|/echo, WS frames):
@@ -408,16 +459,22 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // tables must exist before any frame is read.
   #ensureVisitorTables(now:number):void{
     const sql=this.ctx.storage.sql;
-    sql.exec('CREATE TABLE IF NOT EXISTS visitors(token_hash TEXT PRIMARY KEY,reference TEXT NOT NULL,conversation_id TEXT,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)');
-    sql.exec('DELETE FROM visitors WHERE expires_at<=?',now);
-    // Wiring step 2: visitor conversation <-> agentcode session pinning rides
-    // the visitor row so it dies with visitor TTL. The pin value is the
-    // conversationId, which is the stable agentcode session anchor in the
-    // canonical AgentTurn (no separate session id crosses the wire). ALTER is
-    // idempotent via duplicate-column swallow; deployments whose visitors
-    // table predates the column migrate here.
-    try{sql.exec('ALTER TABLE visitors ADD COLUMN agent_session TEXT');}catch(e){
-      if(!/duplicate column/i.test(e instanceof Error?e.message:String(e)))throw e;
+    if(!this.#visitorTablesReady){
+      sql.exec('CREATE TABLE IF NOT EXISTS visitors(token_hash TEXT PRIMARY KEY,reference TEXT NOT NULL,conversation_id TEXT,created_at INTEGER NOT NULL,expires_at INTEGER NOT NULL)');
+      // Wiring step 2: visitor conversation <-> agentcode session pinning rides
+      // the visitor row so it dies with visitor TTL. The pin value is the
+      // conversationId, which is the stable agentcode session anchor in the
+      // canonical AgentTurn (no separate session id crosses the wire). ALTER is
+      // idempotent via duplicate-column swallow; deployments whose visitors
+      // table predates the column migrate here.
+      try{sql.exec('ALTER TABLE visitors ADD COLUMN agent_session TEXT');}catch(e){
+        if(!/duplicate column/i.test(e instanceof Error?e.message:String(e)))throw e;
+      }
+      this.#visitorTablesReady=true;
+    }
+    if(now-this.#visitorSweepAt>=VISITOR_SWEEP_MIN_MS){
+      sql.exec('DELETE FROM visitors WHERE expires_at<=?',now);
+      this.#visitorSweepAt=now;
     }
   }
   #touchVisitor(visitor:Visitor,now:number):void{
@@ -464,7 +521,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       if(Object.keys(body).some(k=>k!=='newConversation'&&k!=='clientVersion')||(body.newConversation!==undefined&&typeof body.newConversation!=='boolean')||(body.clientVersion!==undefined&&(typeof body.clientVersion!=='string'||!clientVersion.test(body.clientVersion))))return result({error:'invalid_session_request'},400);
       let sessionCookie=cookie;
       if(!visitor||body.newConversation===true){
-        if(sql.exec<{count:number}>('SELECT COUNT(*) AS count FROM visitors').one().count>=1000)return result({error:'visitor_capacity'},503);
+        if(sql.exec<{count:number}>('SELECT COUNT(*) AS count FROM visitors WHERE expires_at>?',now).one().count>=1000)return result({error:'visitor_capacity'},503);
         sessionCookie=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
         const tokenHash=await digest(`${config.id}\n${sessionCookie}`);
         const reference=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -661,7 +718,20 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         |{handoff:true;verifyMs:number;handoffMs:number;spans:Record<string,number|string>}
         |{released:true;verifyMs:number;handoffMs:number;spans:Record<string,number|string>}
         |{handoff:false;verifyMs:number;handoffMs:number;submitMs:number;spans:Record<string,number|string>;requestId:string;reply:string};
-      const outcome=await Promise.race([(async():Promise<AgentOutcome>=>{
+      // FLK-01: the loser of the inline race used to keep running after
+      // catch->fallback() parked the row for the executor, and its late echo
+      // raced the executor's submit (last-writer-wins on the events row).
+      // The controller aborts the loser at the next checkpoint, and the
+      // pre-submit row-state check reconciles against the executor's park, so
+      // a timed-out turn never submits inline. Cross-worker RPC has no wire
+      // cancellation (broker/agent contracts carry no signal), so in-flight
+      // legs run to their next checkpoint — the checkpoints sit ahead of
+      // every irreversible step (agent-result use, echo submit).
+      const inlineControl=new AbortController();
+      const throwIfInlineCancelled=()=>{
+        if(inlineControl.signal.aborted)throw new Error('inline_cancelled');
+      };
+      const work=(async():Promise<AgentOutcome>=>{
         const tVerify=Date.now();
         // Verify-late (async-only): the transcript proof moves to the alarm
         // executor (concurrent with the agent turn, gating the submit), so
@@ -719,6 +789,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         // inline: no flow-route pre-warm and no verify-recipient relay, so
         // the background submit re-resolves both (invisible to the client).
         if(asyncAccept(this.env)){stage='async_accept';return {asyncAccepted:true as const,verifyMs,handoffMs};}
+        throwIfInlineCancelled();
         stage='agentTurn';
         // F5: Flow-route pre-resolve rides alongside the agent turn, off the
         // critical path: the broker warms its cached action resolution while
@@ -736,6 +807,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         }catch{flowRoute=null;}
         const turn=await agent.agentTurn(config,{conversationId:body.conversationId,text:body.text,requestKey,
           messageId:body.messageId,channelId:config.channelId,orgId:config.orgId,...(body.linked?{linked:body.linked}:{})});
+        throwIfInlineCancelled();
         const shaped=shapeAgentResult(turn);
         if(!shaped)throw new Error('agent_reply_invalid');
         if('handoff' in shaped&&shaped.handoff)return {handoff:true as const,verifyMs,handoffMs,spans:shaped.spans};
@@ -747,13 +819,28 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         // resolution finishes instead of echo() starting a duplicate one. The
         // wait is fail-open and bounded by the same 25s inline race.
         if(flowRoute){try{await flowRoute;}catch{/* echo() re-resolves on miss */}}
+        throwIfInlineCancelled();
+        // Reconcile against the executor before the irreversible submit: a
+        // timed-out turn's row is already agent_pending (fallback parked it),
+        // so only an untouched echo_inline row may submit inline.
+        const live=this.#event(requestKey);
+        if(!live||live.state!=='echo_inline')throw new Error('inline_cancelled');
         const submitted=await authed(this.env).echo(config,config.action,
           {conversationId:body.conversationId,text:reply,requestKey,channelId:config.channelId,orgId:config.orgId,
             ...(typeof recipient==='string'&&recipient?{recipient}:{})});
         const submitMs=Date.now()-tSubmit;
         if(!submitted||!/^[A-Za-z0-9]{15,18}$/.test(submitted.requestId||''))throw new Error('agent_submit_unconfirmed');
         return {handoff:false as const,verifyMs,handoffMs,submitMs,spans,requestId:submitted.requestId,reply};
-      })(),new Promise<never>((_,reject)=>setTimeout(()=>reject(new Error('merged_timeout')),25000))]);
+      })();
+      let inlineTimer:ReturnType<typeof setTimeout>|undefined;
+      let outcome:AgentOutcome;
+      try{
+        outcome=await Promise.race([work,new Promise<never>((_,reject)=>{
+          inlineTimer=setTimeout(()=>{inlineControl.abort();reject(new Error('merged_timeout'));},INLINE_RACE_MS);
+        })]);
+      }finally{
+        if(inlineTimer!==undefined)clearTimeout(inlineTimer);
+      }
       if('rejected' in outcome){
         sql.exec('DELETE FROM events WHERE id=?',requestKey);
         sql.exec('UPDATE visitors SET conversation_id=NULL,agent_session=NULL WHERE token_hash=? AND conversation_id=?',visitorToken,body.conversationId);
@@ -974,10 +1061,16 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     const allowed=path.startsWith('/iamessage/api/v2/')||path==='/eventrouter/v1/sse'||path==='/embeddedservice/v1/embedded-service-config';
     if(!allowed||!['GET','POST','PATCH','DELETE','HEAD'].includes(request.method))return reply('not_found',404);
     if(path==='/embeddedservice/v1/embedded-service-config'&&(incoming.searchParams.get('orgId')!==config.orgId||incoming.searchParams.get('esConfigName')!==config.deploymentName))return reply('deployment_mismatch',403);
-    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS request_rate(minute INTEGER PRIMARY KEY,count INTEGER NOT NULL)');
+    if(!this.#requestRateReady){
+      this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS request_rate(minute INTEGER PRIMARY KEY,count INTEGER NOT NULL)');
+      this.#requestRateReady=true;
+    }
     const minute=Math.floor(Date.now()/60000);
     const count=this.ctx.storage.sql.exec<{count:number}>('INSERT INTO request_rate(minute,count) VALUES(?,1) ON CONFLICT(minute) DO UPDATE SET count=count+1 RETURNING count',minute).one().count;
-    this.ctx.storage.sql.exec('DELETE FROM request_rate WHERE minute<?',minute);
+    if(this.#requestRateSweepMinute!==minute){
+      this.ctx.storage.sql.exec('DELETE FROM request_rate WHERE minute<?',minute);
+      this.#requestRateSweepMinute=minute;
+    }
     if(count>600)return reply('rate_limited',429);
     let body:string|undefined;let parsed:any;
     if(!['GET','HEAD'].includes(request.method)){
@@ -1053,7 +1146,11 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     const attempt=async()=>{
       let v:unknown;
       try{v=await broker.browserTurn(config,browser,proof);}
-      catch{throw new Error('verify_unavailable');}
+      catch(cause){
+        const message=cause instanceof Error?cause.message:String(cause);
+        if(VERIFY_LATE_TERMINAL_ATTEMPT.has(message))throw new Error('verify_auth_failed');
+        throw new Error('verify_unavailable');
+      }
       return {code:normCode(v),recipient:normRecipient(v)};
     };
     const reject=(code:string):never=>{
@@ -1108,14 +1205,19 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     }catch{flowRoute=null;}
     const pollProof=async()=>{
       if(first.code==='verified')return {recipient:first.recipient};
-      // First pass only (retry passes never reach here unproven): tight poll
-      // across short-transient AND bind-wait codes; anything else permanent.
+      // First pass only (retry passes never reach here unproven): backoff
+      // poll across short-transient AND bind-wait codes; anything else
+      // permanent. Terminal attempt errors return promptly (FLK-07); only
+      // transient throws consume the budget.
       const tPoll=Date.now();const budget=verifyLateBudgetMs(this.env);
+      let delayMs=VERIFY_LATE_POLL_MS;
       for(;;){
-        await sleep(VERIFY_LATE_POLL_MS);
+        await sleep(delayMs-Math.floor(Math.random()*delayMs*VERIFY_LATE_POLL_JITTER_RATIO));
+        delayMs=Math.min(VERIFY_LATE_POLL_MAX_MS,delayMs*2);
         let v:{code:string;recipient:unknown};
         try{v=await attempt();}
-        catch{
+        catch(cause){
+          if(cause instanceof Error&&cause.message==='verify_auth_failed')throw cause;
           if(Date.now()-tPoll>=budget)throw new Error('verify_poll_exhausted');
           continue;
         }
@@ -1271,7 +1373,8 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
           console.warn(JSON.stringify({event:'agent_alarm_parked',requestKey:row.id,state:row.state,attempts,cause:message.slice(0,200),reason:'attempts_exhausted'}));
           return;
         }
-        const delay=Math.min(300000,2000*2**Math.min(row.attempts,8));
+        const backoffBase=Math.min(ALARM_RETRY_CAP_MS,ALARM_RETRY_BASE_MS*2**Math.min(row.attempts,ALARM_RETRY_MAX_SHIFT));
+        const delay=backoffBase-Math.floor(Math.random()*backoffBase*ALARM_RETRY_JITTER_RATIO);
         this.ctx.storage.sql.exec("UPDATE events SET attempts=attempts+1,next_at=?,error='broker_retry_pending' WHERE id=?",Date.now()+delay,row.id);
         console.warn(JSON.stringify({event:'agent_alarm_retry',requestKey:row.id,state:row.state,attempts,cause:message.slice(0,200)}));
       }

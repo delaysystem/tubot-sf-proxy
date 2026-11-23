@@ -138,6 +138,12 @@ async function postEcho(stub: { fetch(r: Request): Promise<Response> }, reg: { i
 
 const agentReg = { agentMode: "agent", agentName: "Support Agent" };
 const methods = (calls: { method: string }[]) => calls.map((c) => c.method);
+// Overlap-proof waits (FLK-33): fixed sleeps assume scheduling latency, and
+// even condition polling is timing-shaped. Overlap tests instead await
+// deferreds the fakes resolve at the exact progress point, so assertions
+// observe a reached state with no wall-clock or iteration budget involved.
+// A fake that never fires hangs the test into bun's per-test timeout: a loud
+// failure, never a vacuous pass.
 
 describe("agent executor (wiring step 2)", () => {
   test("multi-turn pinning: first turn writes the anchor, later turns re-assert it, agent reply is echoed", async () => {
@@ -571,19 +577,22 @@ describe("agent executor (wiring step 2)", () => {
   test("verify and handoff guard overlap: both start before either finishes", async () => {
     let release!: () => void;
     const gate = new Promise<void>((done) => { release = done; });
+    let bothResolve!: () => void;
+    const bothStarted = new Promise<void>((done) => { bothResolve = done; });
     const started: string[] = [];
+    const markStarted = (name: string) => { started.push(name); if (started.length === 2) bothResolve(); };
     let bothAtRelease = false;
     const s = await setup({
       reg: agentReg,
       broker: {
-        browserTurn: async () => { started.push("verify"); await gate; return "verified"; },
-        sessionState: async () => { started.push("handoff"); await gate; return { escalated: false, queueName: null, queueId: null }; },
+        browserTurn: async () => { markStarted("verify"); await gate; return "verified"; },
+        sessionState: async () => { markStarted("handoff"); await gate; return { escalated: false, queueName: null, queueId: null }; },
       },
       agent: () => ({ reply: "R", handoff: false, spans: { agentMs: 1 } }),
     });
     const { cookie } = await mint(s.stub, s.reg);
     const pending = postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
-    await Bun.sleep(50);
+    await bothStarted;
     bothAtRelease = started.includes("verify") && started.includes("handoff");
     release();
     const r = await pending;
@@ -612,19 +621,22 @@ describe("agent executor (wiring step 2)", () => {
   test("F5: Flow-route pre-resolve starts with the agent turn, off the critical path", async () => {
     let release!: () => void;
     const gate = new Promise<void>((done) => { release = done; });
+    let bothResolve!: () => void;
+    const bothStarted = new Promise<void>((done) => { bothResolve = done; });
     const started: string[] = [];
+    const markStarted = (name: string) => { started.push(name); if (started.length === 2) bothResolve(); };
     const preArgs: unknown[][] = [];
     let bothAtRelease = false;
     const s = await setup({
       reg: agentReg,
       broker: {
-        resolveFlowRoute: async (...a: never[]) => { started.push("preresolve"); preArgs.push(a); await gate; return { ok: true }; },
+        resolveFlowRoute: async (...a: never[]) => { markStarted("preresolve"); preArgs.push(a); await gate; return { ok: true }; },
       },
-      agent: async () => { started.push("agent"); await gate; return { reply: "R", handoff: false, spans: { agentMs: 1 } }; },
+      agent: async () => { markStarted("agent"); await gate; return { reply: "R", handoff: false, spans: { agentMs: 1 } }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     const pending = postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
-    await Bun.sleep(50);
+    await bothStarted;
     bothAtRelease = started.includes("preresolve") && started.includes("agent");
     release();
     const r = await pending;
@@ -643,14 +655,16 @@ describe("agent executor (wiring step 2)", () => {
   test("F5: submit drains a slow pre-resolve before echo, never submits first", async () => {
     let release!: () => void;
     const gate = new Promise<void>((done) => { release = done; });
+    let turnResolve!: () => void;
+    const turnInvoked = new Promise<void>((done) => { turnResolve = done; });
     const s = await setup({
       reg: agentReg,
       broker: { resolveFlowRoute: async () => { await gate; return { ok: true }; } },
-      agent: () => ({ reply: "R", handoff: false, spans: { agentMs: 1 } }),
+      agent: () => { turnResolve(); return { reply: "R", handoff: false, spans: { agentMs: 1 } }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     const pending = postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
-    await Bun.sleep(50);
+    await turnInvoked;
     // Agent reply is in and validated, but echo must still be waiting.
     expect(methods(s.calls)).not.toContain("echo");
     release();
@@ -2002,14 +2016,20 @@ describe("verify-late accept (flag-gated, async-only)", () => {
     // Speculation cost, pre-accepted: a forged FIRST turn starts the agent
     // before the probe rejects it. The burn is exactly one turn (the join
     // never starts a second), and the submit stays proof-gated.
+    // The speculative agent is orphaned when the probe rejects (flush does
+    // not join it), so the burn assertion awaits the invocation itself —
+    // asserting bare turns.length after flush races the signing hops.
+    let agentResolve!: () => void;
+    const agentInvoked = new Promise<void>((done) => { agentResolve = done; });
     const s = await setup({
       reg: agentReg, env: lateEnv,
       broker: { browserTurn: async () => "invalid_turn" },
-      agent: () => ({ reply: "DISCARDED", handoff: false, spans: {} }),
+      agent: () => { agentResolve(); return { reply: "DISCARDED", handoff: false, spans: {} }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     await postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "forged" });
     await s.flush();
+    await agentInvoked;
     expect(s.turns.length).toBe(1);
     expect(methods(s.calls)).not.toContain("echo");
     const row = s.sql.exec("SELECT state, payload, error AS e FROM events").one();
@@ -2021,15 +2041,22 @@ describe("verify-late accept (flag-gated, async-only)", () => {
   test("first pass starts the agent before the first probe returns (speculative)", async () => {
     let releaseProbe: ((v: unknown) => void) | null = null;
     let agentStarted = false;
+    let agentResolve!: () => void;
+    const agentP = new Promise<void>((done) => { agentResolve = done; });
+    let probeResolve!: () => void;
+    const probeHung = new Promise<void>((done) => { probeResolve = done; });
     const s = await setup({
       reg: agentReg, env: lateEnv,
-      broker: { browserTurn: () => new Promise((r) => { releaseProbe = r as (v: unknown) => void; }) },
-      agent: () => { agentStarted = true; return { reply: "SPEC", handoff: false, spans: { agentMs: 1 } }; },
+      // Both fakes sit behind independent async signing chains, so either
+      // may fire first: the test awaits both invocations, and the overlap
+      // proof is that the agent started while the probe is still unreleased.
+      broker: { browserTurn: () => { probeResolve(); return new Promise((r) => { releaseProbe = r as (v: unknown) => void; }); } },
+      agent: () => { agentStarted = true; agentResolve(); return { reply: "SPEC", handoff: false, spans: { agentMs: 1 } }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     await postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
     const p = s.flush();
-    await new Promise((r) => setTimeout(r, 100));
+    await Promise.all([agentP, probeHung]);
     // Serial code would still be stuck awaiting the first probe here.
     expect(agentStarted).toBe(true);
     releaseProbe!({ code: "verified", recipient: GUEST });
@@ -2240,18 +2267,22 @@ describe("async overhead trims (executor immediacy + concurrent handoff)", () =>
     let release: ((v: unknown) => void) | null = null;
     let agentStarted = false;
     let handoffReads = 0;
+    let agentResolve!: () => void;
+    const agentP = new Promise<void>((done) => { agentResolve = done; });
+    let handoffResolve!: () => void;
+    const handoffHung = new Promise<void>((done) => { handoffResolve = done; });
     const s = await setup({
       reg: agentReg, env: { ASYNC_ACCEPT: "on" },
       // Call 1 is the accept-time cached read (resolves); call 2 is the
       // drive's live re-check (hangs until released). Counting pins the
       // hang to the drive deterministically — no flip-timing hole.
-      broker: { sessionState: () => (++handoffReads === 1 ? Promise.resolve(null) : new Promise((r) => { release = r as (v: unknown) => void; })) },
-      agent: () => { agentStarted = true; return { reply: "C", handoff: false, spans: { agentMs: 1 } }; },
+      broker: { sessionState: () => (++handoffReads === 1 ? Promise.resolve(null) : new Promise((r) => { handoffResolve(); release = r as (v: unknown) => void; })) },
+      agent: () => { agentStarted = true; agentResolve(); return { reply: "C", handoff: false, spans: { agentMs: 1 } }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     await postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
     const p = s.flush();
-    await new Promise((r) => setTimeout(r, 100));
+    await Promise.all([agentP, handoffHung]);
     // Serial code is still stuck awaiting the handoff read here.
     expect(agentStarted).toBe(true);
     expect(handoffReads).toBe(2);
@@ -2264,17 +2295,21 @@ describe("async overhead trims (executor immediacy + concurrent handoff)", () =>
     let release: ((v: unknown) => void) | null = null;
     let agentStarted = false;
     let handoffReads = 0;
+    let agentResolve!: () => void;
+    const agentP = new Promise<void>((done) => { agentResolve = done; });
+    let handoffResolve!: () => void;
+    const handoffHung = new Promise<void>((done) => { handoffResolve = done; });
     const s = await setup({
       reg: agentReg, env: { ASYNC_ACCEPT: "on", VERIFY_LATE: "on" },
       // Verify-late accept skips the live read for this fresh conversation,
       // so call 1 is the drive's re-check: hang it until released.
-      broker: { sessionState: () => { handoffReads++; return new Promise((r) => { release = r as (v: unknown) => void; }); } },
-      agent: () => { agentStarted = true; return { reply: "C", handoff: false, spans: { agentMs: 1 } }; },
+      broker: { sessionState: () => { handoffReads++; handoffResolve(); return new Promise((r) => { release = r as (v: unknown) => void; }); } },
+      agent: () => { agentStarted = true; agentResolve(); return { reply: "C", handoff: false, spans: { agentMs: 1 } }; },
     });
     const { cookie } = await mint(s.stub, s.reg);
     await postEcho(s.stub, s.reg, cookie, { conversationId: crypto.randomUUID(), messageId: crypto.randomUUID(), text: "hi" });
     const p = s.flush();
-    await new Promise((r) => setTimeout(r, 100));
+    await Promise.all([agentP, handoffHung]);
     expect(agentStarted).toBe(true);
     expect(handoffReads).toBe(1);
     release!(null);
