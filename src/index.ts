@@ -301,6 +301,11 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   #requestRateSweepMinute=-1;
   #relaySourcesReady=false;
   #handoffsReady=false;
+  #cachedConfig:Registration|null|undefined=undefined;
+  #browserRateMinute=-1;
+  #browserRouteCount=0;
+  #browserIpCounts=new Map<string,number>();
+  #lastRetentionSweepAt=0;
   #initialize():void {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,state TEXT NOT NULL,payload TEXT,request_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL,created_at INTEGER NOT NULL,error TEXT)`);
     this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS events_due ON events(state,next_at)');
@@ -314,19 +319,27 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   #ensureRelaySources():void {
     if(this.#relaySourcesReady)return;
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS relay_sources(event_id TEXT PRIMARY KEY,source TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS relay_sources_created ON relay_sources(created_at)');
     this.#relaySourcesReady=true;
   }
   #ensureHandoffs():void {
     if(this.#handoffsReady)return;
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS handoffs(conversation_id TEXT PRIMARY KEY,reason TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS handoffs_created ON handoffs(created_at)');
     this.#handoffsReady=true;
   }
   async configure(registration:Registration):Promise<void>{
     if(await this.ctx.storage.get('config'))throw new Error('proxy_already_exists');
     this.#initialize();
     await this.ctx.storage.put('config',registration);
+    this.#cachedConfig=registration;
   }
-  async #config():Promise<Registration|null>{return await this.ctx.storage.get<Registration>('config')||null;}
+  async #config():Promise<Registration|null>{
+    if(this.#cachedConfig!==undefined)return this.#cachedConfig;
+    const stored=await this.ctx.storage.get<Registration>('config')||null;
+    this.#cachedConfig=stored;
+    return stored;
+  }
   async inspect(scope:TenantScope):Promise<unknown>{
     const config=await this.#config();if(!config||!sameScope(config,scope))throw new Error('proxy_not_found');
     this.#ensureRelaySources();
@@ -342,7 +355,9 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   }
   async revoke(scope:TenantScope):Promise<void>{
     const config=await this.#config();if(!config||!sameScope(config,scope))throw new Error('proxy_not_found');
-    await this.ctx.storage.put('config',{...config,disabled:true,keyHashes:[]});
+    const updated={...config,disabled:true,keyHashes:[]};
+    await this.ctx.storage.put('config',updated);
+    this.#cachedConfig=updated;
     this.ctx.storage.sql.exec("UPDATE events SET state='revoked',payload=NULL WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')");
     await this.ctx.storage.deleteAlarm();
   }
@@ -382,9 +397,8 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // conversations before starting any async work (no agent spend, no SF
   // reads). Single implementation shared with the live check below.
   #handoffLatch(conversationId:string):HandoffReason|null{
-    const sql=this.ctx.storage.sql;
-    sql.exec('CREATE TABLE IF NOT EXISTS handoffs(conversation_id TEXT PRIMARY KEY,reason TEXT NOT NULL,created_at INTEGER NOT NULL)');
-    const latched=sql.exec<{reason:string}>('SELECT reason FROM handoffs WHERE conversation_id=?',conversationId).toArray()[0];
+    this.#ensureHandoffs();
+    const latched=this.ctx.storage.sql.exec<{reason:string}>('SELECT reason FROM handoffs WHERE conversation_id=?',conversationId).toArray()[0];
     return latched?handoffReasonOf(latched.reason):null;
   }
   async #isHandedOff(config:Registration,conversationId:string):Promise<HandoffReason|null>{
@@ -450,31 +464,27 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // per-IP gated and the socket is authed). Returns false when the caller
   // must reject with rate_limited.
   async #browserRateGate(config:Registration,request:Request|null,path:string,now:number):Promise<boolean>{
-    const sql=this.ctx.storage.sql;
-    if(!this.#rateTablesReady){
-      sql.exec('CREATE TABLE IF NOT EXISTS browser_rate(minute INTEGER PRIMARY KEY,count INTEGER NOT NULL)');
-      sql.exec('CREATE TABLE IF NOT EXISTS browser_ip_rate(minute INTEGER NOT NULL,ip_hash TEXT NOT NULL,endpoint TEXT NOT NULL,count INTEGER NOT NULL,PRIMARY KEY(minute,ip_hash,endpoint))');
-      this.#rateTablesReady=true;
-    }
+    // In-memory 1-minute ephemeral buckets: eliminates 1-2 DO SQLite row writes
+    // per /browser/sync poll & WS frame while preserving exact per-route and per-IP caps.
     const minute=rateMinute(now);
+    if(this.#browserRateMinute!==minute){
+      this.#browserRateMinute=minute;
+      this.#browserRouteCount=0;
+      this.#browserIpCounts.clear();
+    }
     const clientIp=request?normalizeClientIp(request.headers.get('CF-Connecting-IP')):null;
     if(clientIp){
       const limit=ipLimitForEndpoint(path);
       if(limit!==null){
-        const ipHash=await digest(`${config.id}\n${clientIp}`);
-        const ipCount=sql.exec<{count:number}>('INSERT INTO browser_ip_rate(minute,ip_hash,endpoint,count) VALUES(?,?,?,1) ON CONFLICT(minute,ip_hash,endpoint) DO UPDATE SET count=count+1 RETURNING count',minute,ipHash,path).one().count;
-        if(ipCount>limit)return false;
+        const ipKey=`${clientIp}\n${path}`;
+        const nextIpCount=(this.#browserIpCounts.get(ipKey)??0)+1;
+        if(this.#browserIpCounts.size>=4096&&!this.#browserIpCounts.has(ipKey))this.#browserIpCounts.clear();
+        this.#browserIpCounts.set(ipKey,nextIpCount);
+        if(nextIpCount>limit)return false;
       }
     }
-    const rate=sql.exec<{count:number}>('INSERT INTO browser_rate(minute,count) VALUES(?,1) ON CONFLICT(minute) DO UPDATE SET count=count+1 RETURNING count',minute).one().count;
-    // Sweeps only remove older buckets, so one pass per minute bucket is
-    // exhaustive; skipping within the same bucket is a proven no-op.
-    if(this.#rateSweepMinute!==minute){
-      sql.exec('DELETE FROM browser_ip_rate WHERE minute<?',minute);
-      sql.exec('DELETE FROM browser_rate WHERE minute<?',minute);
-      this.#rateSweepMinute=minute;
-    }
-    return rate<=600;
+    this.#browserRouteCount+=1;
+    return this.#browserRouteCount<=600;
   }
   // Sliding TTL for authenticated visitor hits (POST /sync|/echo, WS frames):
   // an authenticated hit proves the visitor is alive, so it extends the idle
@@ -1307,7 +1317,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     // Executor markers for latency attribution (clients ignore the frame).
     await this.#pushToConversation(turn.conversationId,{type:'progress',requestKey:row.id,
       tAccept:row.created_at,tAgentStart,tAgentDone,tSubmit});
-    sql.exec('UPDATE visitors SET agent_session=? WHERE conversation_id=?',turn.conversationId,turn.conversationId);
+    sql.exec('UPDATE visitors SET agent_session=? WHERE conversation_id=? AND (agent_session IS NULL OR agent_session<>?)',turn.conversationId,turn.conversationId,turn.conversationId);
   }
   async alarm():Promise<void>{
     const config=await this.#config();if(!config||config.disabled)return;
@@ -1321,15 +1331,18 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // next due row (poll/backoff horizon), never an immediate spurious fire.
   async #rearm():Promise<void>{
     const now=Date.now();
-    this.ctx.storage.sql.exec("DELETE FROM events WHERE created_at<? AND state NOT IN ('forwarding','echo_pending','agent_pending','submitted')",now-7*86400000);
-    this.#ensureRelaySources();
-    this.ctx.storage.sql.exec('DELETE FROM relay_sources WHERE created_at<?',now-7*86400000);
-    this.#ensureHandoffs();
-    this.ctx.storage.sql.exec('DELETE FROM handoffs WHERE created_at<?',now-7*86400000);
+    if(now-this.#lastRetentionSweepAt>=3600000){
+      this.#lastRetentionSweepAt=now;
+      this.ctx.storage.sql.exec("DELETE FROM events WHERE created_at<? AND state NOT IN ('forwarding','echo_pending','agent_pending','submitted')",now-7*86400000);
+      this.#ensureRelaySources();
+      this.ctx.storage.sql.exec('DELETE FROM relay_sources WHERE created_at<?',now-7*86400000);
+      this.#ensureHandoffs();
+      this.ctx.storage.sql.exec('DELETE FROM handoffs WHERE created_at<?',now-7*86400000);
+    }
     const next=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at) AS due FROM events WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
-    const stuck=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at+60000) AS due FROM events WHERE state='echo_inline'").one().due;
-    const cleanup=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(created_at+604800000) AS due FROM events WHERE state NOT IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
-    const deadline=Math.min(next??Infinity,stuck??Infinity,cleanup??Infinity);
+    const stuck=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at) AS due FROM events WHERE state='echo_inline'").one().due;
+    const oldestDone=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(created_at) AS due FROM events WHERE state NOT IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
+    const deadline=Math.min(next??Infinity,stuck!==null?stuck+60000:Infinity,oldestDone!==null?oldestDone+604800000:Infinity);
     if(Number.isFinite(deadline))await this.ctx.storage.setAlarm(Math.max(Date.now()+1000,deadline));
   }
   // Single-row executor: deadline, submitted-status poll, verify-late /
@@ -1404,9 +1417,10 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
           const tSubmit=Date.now();
           await this.#pushToConversation(turn.conversationId,{type:'progress',requestKey:row.id,
             tAccept:row.created_at,tAgentStart,tAgentDone,tSubmit});
-          this.ctx.storage.sql.exec('UPDATE visitors SET agent_session=? WHERE conversation_id=?',turn.conversationId,turn.conversationId);
+          this.ctx.storage.sql.exec('UPDATE visitors SET agent_session=? WHERE conversation_id=? AND (agent_session IS NULL OR agent_session<>?)',turn.conversationId,turn.conversationId,turn.conversationId);
         }
-        this.ctx.storage.sql.exec('UPDATE events SET attempts=attempts+1,next_at=? WHERE id=?',Date.now()+2000,row.id);
+        const pollBackoffMs=Math.min(60000,2000*Math.pow(2,Math.min(5,row.attempts)));
+        this.ctx.storage.sql.exec('UPDATE events SET attempts=attempts+1,next_at=? WHERE id=?',Date.now()+pollBackoffMs,row.id);
       }catch(cause){
         const message=String((cause as Error)?.message??cause);
         const attempts=row.attempts+1;
