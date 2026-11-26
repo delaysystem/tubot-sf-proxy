@@ -30,10 +30,9 @@ async function sha256Hex(data: string): Promise<string> {
   return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function hmacBase64url(keyBytes: Uint8Array, data: string): Promise<string> {
-  const k = await crypto.subtle.importKey('raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
-  return base64url(new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data))));
-}
+const MAX_ORG_KEY_CACHE = 512;
+const orgHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const rawOrgKeyCache = new Map<string, Promise<Uint8Array>>();
 
 /** Fail-fast key check: throws when the caller key is missing or short. Never returns an unusable key. */
 export function assertCallerKey(key: unknown): string {
@@ -49,14 +48,46 @@ export function assertOrgId(org: unknown): string {
   return org;
 }
 
+async function hmacBase64urlKey(key: CryptoKey, data: string): Promise<string> {
+  return base64url(new Uint8Array(await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(data))));
+}
+
+function getOrgHmacKey(masterKey: string, caller: string, orgId: string): Promise<CryptoKey> {
+  const cacheKey = `${masterKey}\0${caller}\0${orgId}`;
+  let pending = orgHmacKeyCache.get(cacheKey);
+  if (!pending) {
+    if (orgHmacKeyCache.size >= MAX_ORG_KEY_CACHE) {
+      const first = orgHmacKeyCache.keys().next().value;
+      if (first !== undefined) orgHmacKeyCache.delete(first);
+    }
+    pending = deriveOrgKey(masterKey, orgId)
+      .then(raw => crypto.subtle.importKey('raw', raw, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']))
+      .catch(err => { orgHmacKeyCache.delete(cacheKey); throw err; });
+    orgHmacKeyCache.set(cacheKey, pending);
+  }
+  return pending;
+}
+
 /** Per-org HMAC key: HKDF-SHA256(masterKey, "tubot-rpc-org-v1", caller + "\n" + orgId). */
 export async function deriveOrgKey(masterKey: string, orgId: string): Promise<Uint8Array> {
-  const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(masterKey), 'HKDF', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(
-    {name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('tubot-rpc-org-v1'),
-     info: new TextEncoder().encode(`${RPC_CALLER_ID}\n${orgId}`)},
-    ikm, 256);
-  return new Uint8Array(bits);
+  const cacheKey = `${masterKey}\0${RPC_CALLER_ID}\0${orgId}`;
+  let pending = rawOrgKeyCache.get(cacheKey);
+  if (!pending) {
+    if (rawOrgKeyCache.size >= MAX_ORG_KEY_CACHE) {
+      const first = rawOrgKeyCache.keys().next().value;
+      if (first !== undefined) rawOrgKeyCache.delete(first);
+    }
+    pending = (async () => {
+      const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(masterKey), 'HKDF', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        {name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('tubot-rpc-org-v1'),
+         info: new TextEncoder().encode(`${RPC_CALLER_ID}\n${orgId}`)},
+        ikm, 256);
+      return new Uint8Array(bits);
+    })().catch(err => { rawOrgKeyCache.delete(cacheKey); throw err; });
+    rawOrgKeyCache.set(cacheKey, pending);
+  }
+  return pending;
 }
 
 export async function signRpcArgs(key: string, org: string, method: string, businessArgs: unknown[], opts?: {timestamp?: string; nonce?: string}): Promise<RpcSignedEnvelope> {
@@ -66,7 +97,7 @@ export async function signRpcArgs(key: string, org: string, method: string, busi
   const nonce = opts?.nonce ?? base64url(crypto.getRandomValues(new Uint8Array(18)));
   const argsDigest = await sha256Hex(stableJson(businessArgs));
   const canonical = `${RPC_CALLER_ID}\n${org}\n${method}\n${timestamp}\n${nonce}\n${argsDigest}`;
-  const signature = await hmacBase64url(await deriveOrgKey(key, org), canonical);
+  const signature = await hmacBase64urlKey(await getOrgHmacKey(key, RPC_CALLER_ID, org), canonical);
   return {caller: RPC_CALLER_ID, org, timestamp, nonce, signature};
 }
 

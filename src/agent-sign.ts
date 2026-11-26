@@ -24,19 +24,46 @@ async function sha256Hex(data: string): Promise<string> {
   return Array.from(new Uint8Array(d), b => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function hmacBase64url(keyBytes: Uint8Array, data: string): Promise<string> {
-  const k = await crypto.subtle.importKey('raw', keyBytes, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']);
-  return base64url(new Uint8Array(await crypto.subtle.sign('HMAC', k, new TextEncoder().encode(data))));
+const MAX_AGENT_KEY_CACHE = 512;
+const agentHmacKeyCache = new Map<string, Promise<CryptoKey>>();
+const rawAgentKeyCache = new Map<string, Promise<Uint8Array>>();
+
+function getAgentHmacKey(masterKey: string, orgId: string): Promise<CryptoKey> {
+  const cacheKey = `${masterKey}\0${AGENT_RPC_CALLER_ID}\0${orgId}`;
+  let pending = agentHmacKeyCache.get(cacheKey);
+  if (!pending) {
+    if (agentHmacKeyCache.size >= MAX_AGENT_KEY_CACHE) {
+      const first = agentHmacKeyCache.keys().next().value;
+      if (first !== undefined) agentHmacKeyCache.delete(first);
+    }
+    pending = deriveAgentOrgKey(masterKey, orgId)
+      .then(raw => crypto.subtle.importKey('raw', raw, {name: 'HMAC', hash: 'SHA-256'}, false, ['sign']))
+      .catch(err => { agentHmacKeyCache.delete(cacheKey); throw err; });
+    agentHmacKeyCache.set(cacheKey, pending);
+  }
+  return pending;
 }
 
 /** Per-org HMAC key: HKDF-SHA256(masterKey, "tubot-rpc-org-v1", caller + "\n" + orgId). */
 export async function deriveAgentOrgKey(masterKey: string, orgId: string): Promise<Uint8Array> {
-  const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(masterKey), 'HKDF', false, ['deriveBits']);
-  const bits = await crypto.subtle.deriveBits(
-    {name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('tubot-rpc-org-v1'),
-     info: new TextEncoder().encode(`${AGENT_RPC_CALLER_ID}\n${orgId}`)},
-    ikm, 256);
-  return new Uint8Array(bits);
+  const cacheKey = `${masterKey}\0${AGENT_RPC_CALLER_ID}\0${orgId}`;
+  let pending = rawAgentKeyCache.get(cacheKey);
+  if (!pending) {
+    if (rawAgentKeyCache.size >= MAX_AGENT_KEY_CACHE) {
+      const first = rawAgentKeyCache.keys().next().value;
+      if (first !== undefined) rawAgentKeyCache.delete(first);
+    }
+    pending = (async () => {
+      const ikm = await crypto.subtle.importKey('raw', new TextEncoder().encode(masterKey), 'HKDF', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits(
+        {name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('tubot-rpc-org-v1'),
+         info: new TextEncoder().encode(`${AGENT_RPC_CALLER_ID}\n${orgId}`)},
+        ikm, 256);
+      return new Uint8Array(bits);
+    })().catch(err => { rawAgentKeyCache.delete(cacheKey); throw err; });
+    rawAgentKeyCache.set(cacheKey, pending);
+  }
+  return pending;
 }
 
 export async function signAgentRpcArgs(key: string, org: string, method: string, businessArgs: unknown[], opts?: {timestamp?: string; nonce?: string}): Promise<AgentRpcSignedEnvelope> {
@@ -46,7 +73,7 @@ export async function signAgentRpcArgs(key: string, org: string, method: string,
   const nonce = opts?.nonce ?? base64url(crypto.getRandomValues(new Uint8Array(18)));
   const argsDigest = await sha256Hex(stableJson(businessArgs));
   const canonical = `${AGENT_RPC_CALLER_ID}\n${org}\n${method}\n${timestamp}\n${nonce}\n${argsDigest}`;
-  const signature = await hmacBase64url(await deriveAgentOrgKey(key, org), canonical);
+  const signature = base64url(new Uint8Array(await crypto.subtle.sign('HMAC', await getAgentHmacKey(key, org), new TextEncoder().encode(canonical))));
   return {caller: AGENT_RPC_CALLER_ID, org, timestamp, nonce, signature};
 }
 

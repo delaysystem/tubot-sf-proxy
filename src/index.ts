@@ -13,6 +13,7 @@ interface ProxyEnv {
   SF_AUTH_CALLER_KEY:string;
   AGENT_RPC_KEY:string;
   PROXY_ENCRYPTION_KEY:string;
+  PROXY_ENCRYPTION_KEY_NEXT?:string;
   PROXY_PUBLIC_ORIGIN:string;
   AGENTCODE?:AgentService;
   /** Opt-in 202-async accept: '1'/'on'/'true'/'yes' releases the client
@@ -163,7 +164,15 @@ const relaySourceOf=(request:Request):RelaySource=>{
   if(((request.headers.get('x-tubot-harness')||'').trim()||(request.headers.get('x-test-browser')||'').trim()))return 'harness';
   return (request.headers.get('x-tubot-relay')||'').trim().toLowerCase()==='snippet'?'snippet':'lwc';
 };
-const reply=(error:string,status:number)=>Response.json({error},{status,headers:{'Cache-Control':'no-store'}});
+const SECURITY_HEADERS={'Strict-Transport-Security':'max-age=31536000; includeSubDomains; preload','X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin','Referrer-Policy':'same-origin','X-Frame-Options':'DENY'} as const;
+const reply=(error:string,status:number)=>Response.json({error},{status,headers:{'Cache-Control':'no-store',...SECURITY_HEADERS}});
+// Channel-grant recheck interval (ms) for serving paths. /session mints check
+// authorize() every time (fresh sessions are highest-risk); /echo, /sync and
+// WS turns recheck at most this often so a revoked grant stops serving within
+// minutes instead of at visitor expiry (30m idle / 8h absolute), without a
+// broker round-trip on every 2.5s poll. In-memory per DO instance: a cold
+// start re-checks immediately (fail-closed on wake).
+const GRANT_CHECK_TTL_MS=300000;
 const sameScope=(a:TenantScope,b:TenantScope)=>a.teamId===b.teamId&&a.orgId===b.orgId&&a.channelId===b.channelId;
 const authed=(env:ProxyEnv)=>signedBroker(env.SF_BROKER,env.SF_AUTH_CALLER_KEY);
 // Agent-only result shaping, shared by the inline executor and the durable
@@ -267,6 +276,14 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // In-memory send-hint table only (no storage: hints are telemetry, and a
   // lost entry merely drops a hinted mark, never a turn).
   #hintTs=new Map<string,number>();
+  #grantCheckedAt=0;
+  #grantOk=false;
+  async #grantFresh(config:Registration):Promise<boolean>{
+    const now=Date.now();
+    if(this.#grantOk&&now-this.#grantCheckedAt<GRANT_CHECK_TTL_MS)return true;
+    try{await authed(this.env).authorize(config);}catch{this.#grantOk=false;this.#grantCheckedAt=now;return false;}
+    this.#grantOk=true;this.#grantCheckedAt=now;return true;
+  }
   // Accept-side handoff verdict cache (async paths only — the alarm executor
   // re-checks live, so a stale null here only costs one suppressed pass, and
   // positives latch durably anyway). Resident-memory only: eviction drops to
@@ -282,9 +299,12 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   #visitorSweepAt=0;
   #requestRateReady=false;
   #requestRateSweepMinute=-1;
+  #relaySourcesReady=false;
+  #handoffsReady=false;
   #initialize():void {
     this.ctx.storage.sql.exec(`CREATE TABLE IF NOT EXISTS events(id TEXT PRIMARY KEY,fingerprint TEXT NOT NULL,state TEXT NOT NULL,payload TEXT,request_id TEXT,attempts INTEGER NOT NULL DEFAULT 0,next_at INTEGER NOT NULL,created_at INTEGER NOT NULL,error TEXT)`);
     this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS events_due ON events(state,next_at)');
+    this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS events_created ON events(created_at)');
     this.#ensureRelaySources();
   }
   // Per-turn relay-source marks for browser (widget-relay) outbox rows only.
@@ -292,7 +312,14 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // without a mark predate tracking (or arrived via the SCRT inbound path)
   // and inspect reports them honestly as unmarked.
   #ensureRelaySources():void {
+    if(this.#relaySourcesReady)return;
     this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS relay_sources(event_id TEXT PRIMARY KEY,source TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.#relaySourcesReady=true;
+  }
+  #ensureHandoffs():void {
+    if(this.#handoffsReady)return;
+    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS handoffs(conversation_id TEXT PRIMARY KEY,reason TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.#handoffsReady=true;
   }
   async configure(registration:Registration):Promise<void>{
     if(await this.ctx.storage.get('config'))throw new Error('proxy_already_exists');
@@ -404,7 +431,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   }
   async #latchHandoff(conversationId:string,reason:HandoffReason):Promise<void>{
     const sql=this.ctx.storage.sql;
-    sql.exec('CREATE TABLE IF NOT EXISTS handoffs(conversation_id TEXT PRIMARY KEY,reason TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.#ensureHandoffs();
     sql.exec('INSERT OR IGNORE INTO handoffs(conversation_id,reason,created_at) VALUES(?,?,?)',conversationId,reason,Date.now());
   }
   // Parks a suppressed turn: latch the conversation, terminal-park the row
@@ -470,6 +497,8 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       try{sql.exec('ALTER TABLE visitors ADD COLUMN agent_session TEXT');}catch(e){
         if(!/duplicate column/i.test(e instanceof Error?e.message:String(e)))throw e;
       }
+      sql.exec('CREATE INDEX IF NOT EXISTS visitors_conv ON visitors(conversation_id)');
+      sql.exec('CREATE INDEX IF NOT EXISTS visitors_exp ON visitors(expires_at)');
       this.#visitorTablesReady=true;
     }
     if(now-this.#visitorSweepAt>=VISITOR_SWEEP_MIN_MS){
@@ -489,13 +518,18 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   async #browser(request:Request,config:Registration):Promise<Response>{
     if(!config.browser)return reply('not_found',404);
     const rawOrigin=request.headers.get('Origin');
-    const origin=rawOrigin!==null?rawOrigin:(()=>{try{const r=request.headers.get('Referer');return r?new URL(r).origin:null;}catch{return null;}})();
+    // Require explicit Origin header (CORS preflight + fetch send Origin). No Referer fallback:
+    // Referer is client-controllable and spoofable via fetch from attacker origin with Referrer-Policy none.
+    const origin=rawOrigin!==null?rawOrigin.trim():null;
+    if(origin===null)return reply('origin_forbidden',403);
     // Exact-match allow-set: the Experience site origin plus the deployment's
     // VF test-page origin for V1 snippet POSTs. Registrations stored before
     // origins existed fall back to the canonical primary, unchanged.
     const allowedOrigins=(config.browser.origins&&config.browser.origins.length?config.browser.origins:[config.browser.origin]);
-    if(origin===null||!allowedOrigins.includes(origin))return reply('origin_forbidden',403);
-    const cors={'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Credentials':'true','Vary':'Origin','Cache-Control':'no-store'};
+    // Allowlist may contain https:// or bare host; normalize to origin form and compare exactly
+    const allowedSet=new Set(allowedOrigins.map(o=>{try{return o.startsWith('https://')?o:o.startsWith('http')?o:`https://${o}`;}catch{return o;}}));
+    if(!allowedSet.has(origin))return reply('origin_forbidden',403);
+    const cors={'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Credentials':'true','Vary':'Origin','Cache-Control':'no-store','Content-Security-Policy':'frame-ancestors none','Strict-Transport-Security':'max-age=31536000; includeSubDomains; preload','X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin','Referrer-Policy':'same-origin','X-Frame-Options':'DENY'};
     const result=(body:unknown,status=200,headers:Record<string,string>={})=>Response.json(body,{status,headers:{...cors,...headers}});
     const path=new URL(request.url).pathname.slice(`/p/${config.id}/browser`.length);
     if(!['/session','/echo','/sync'].includes(path))return result({error:'not_found'},404);
@@ -529,7 +563,8 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         sql.exec('INSERT INTO visitors(token_hash,reference,created_at,expires_at) VALUES(?,?,?,?)',visitor.token_hash,visitor.reference,now,visitor.expires_at);
       }
       const expires=Math.min(now+VISITOR_IDLE_TTL_MS,visitor.created_at+VISITOR_MAX_AGE_MS);sql.exec('UPDATE visitors SET expires_at=? WHERE token_hash=?',expires,visitor.token_hash);
-      const {reference}=await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference);
+      const {reference}=await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference,this.env.PROXY_ENCRYPTION_KEY_NEXT);
+      // LWR cross-site requires SameSite=None; Secure; Partitioned (Strict breaks iframe)
       return result({reference,visitorToken:sessionCookie,expiresAt:expires,parameterName:'echoVisitorRef'},200,{'Set-Cookie':`__Secure-tubot-echo=${sessionCookie}; Path=/p/${config.id}/browser; Max-Age=${Math.floor((expires-now)/1000)}; HttpOnly; Secure; SameSite=None; Partitioned`});
     }
     if(!visitor)return result({error:'visitor_unauthorized'},401);
@@ -546,13 +581,14 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   async #serveBrowserSync<R>(config:Registration,body:any,visitor:Visitor,relaySource:RelaySource,
       result:(body:unknown,status?:number,headers?:Record<string,string>)=>R):Promise<R>{
     if(!config.browser)return result({error:'not_found'},404);
+    if(!await this.#grantFresh(config))return result({error:'channel_not_authorized'},403);
     const sql=this.ctx.storage.sql;
     if(Object.keys(body).some(k=>!['conversationId','linked','clientVersion'].includes(k))||(body.conversationId!==undefined&&!uuid.test(body.conversationId||''))||(body.clientVersion!==undefined&&(typeof body.clientVersion!=='string'||!clientVersion.test(body.clientVersion))))return result({error:'invalid_sync'},400);
     let linked:Record<string,string>|undefined;
     try{linked=parseLinkedContext(body.linked);}catch{return result({error:'invalid_sync'},400);}
     let reference:string;
     try{
-      reference=(await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference)).reference;
+      reference=(await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference,this.env.PROXY_ENCRYPTION_KEY_NEXT)).reference;
     }catch{return result({error:'verification_unavailable'},503);}
     if((await this.#config())?.disabled)return result({error:'proxy_revoked'},403);
     const broker=authed(this.env);
@@ -607,6 +643,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   // clients observe the same accept/reject semantics.
   async #serveEchoTurn<R>(config:Registration,body:any,visitor:Visitor,relaySource:RelaySource,
       result:(body:unknown,status?:number,headers?:Record<string,string>)=>R):Promise<R>{
+    if(!await this.#grantFresh(config))return result({error:'channel_not_authorized'},403);
     const sql=this.ctx.storage.sql;
     if(Object.keys(body).some(k=>!['conversationId','messageId','text','linked','clientVersion'].includes(k))||!uuid.test(body.conversationId||'')||!uuid.test(body.messageId||'')||typeof body.text!=='string'||!body.text.length||body.text.length>4096||(body.clientVersion!==undefined&&(typeof body.clientVersion!=='string'||!clientVersion.test(body.clientVersion))))return result({error:'invalid_message'},400);
     let linked:Record<string,string>|undefined;
@@ -626,7 +663,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       (typeof visitor.agent_session==='string'&&visitor.agent_session.length>0&&visitor.agent_session!==body.conversationId);
     let reference:string;
     try{
-      reference=(await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference)).reference;
+      reference=(await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference,this.env.PROXY_ENCRYPTION_KEY_NEXT)).reference;
     }catch{return result({error:'verification_unavailable'},503);}
     if((await this.#config())?.disabled)return result({error:'proxy_revoked'},403);
     if(pinMismatch&&!(await this.#adoptConversation(config,visitor,reference,body.conversationId,body.messageId,body.text)))
@@ -901,9 +938,11 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     if(request.method!=='GET')return reply('method_not_allowed',405);
     if(request.headers.get('Upgrade')?.toLowerCase()!=='websocket')return reply('upgrade_required',426);
     const rawOrigin=request.headers.get('Origin');
-    const origin=rawOrigin!==null?rawOrigin:(()=>{try{const r=request.headers.get('Referer');return r?new URL(r).origin:null;}catch{return null;}})();
+    const origin=rawOrigin!==null?rawOrigin.trim():null;
+    if(origin===null)return reply('origin_forbidden',403);
     const allowedOrigins=(config.browser.origins&&config.browser.origins.length?config.browser.origins:[config.browser.origin]);
-    if(origin===null||!allowedOrigins.includes(origin))return reply('origin_forbidden',403);
+    const allowedSetWs=new Set(allowedOrigins.map(o=>{try{return o.startsWith('https://')?o:o.startsWith('http')?o:`https://${o}`;}catch{return o;}}));
+    if(!allowedSetWs.has(origin))return reply('origin_forbidden',403);
     if(!await this.#browserRateGate(config,request,'/ws',Date.now()))return reply('rate_limited',429);
     this.#ensureVisitorTables(Date.now());
     return super.fetch(request);
@@ -1052,9 +1091,9 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     if(key.length<32||key.length>256)return reply('unauthorized',401);
     const hash=await digest(`${config.id}\n${key}`);
     if(!config.keyHashes.some(h=>equalDigest(h,hash)))return reply('unauthorized',401);
-    try{await authed(this.env).authorize(config);}catch{return reply('channel_not_authorized',403);}
+    if(!await this.#grantFresh(config))return reply('channel_not_authorized',403);
     const orgHeader=request.headers.get('X-Org-Id');
-    if(orgHeader && orgHeader.slice(0,15)!==config.orgId.slice(0,15))return reply('org_mismatch',403);
+    if(orgHeader&&(orgHeader.length>18||!/^[A-Za-z0-9]{15,18}$/.test(orgHeader)||orgHeader.slice(0,15)!==config.orgId.slice(0,15)))return reply('org_mismatch',403);
     const incoming=new URL(request.url);const prefix=`/p/${config.id}`;
     const path=incoming.pathname.slice(prefix.length);
     if(!incoming.pathname.startsWith(prefix+'/')||/[\\%\u0000-\u001f]/.test(path)||path.includes('//'))return reply('not_found',404);
@@ -1103,7 +1142,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       await this.#schedule(30000);
     }
     const headers=new Headers(request.headers);
-    for(const name of ['X-Tubot-Proxy-Key','Cookie','Host','Origin','Referer','CF-Connecting-IP','X-Forwarded-For','Forwarded'])headers.delete(name);
+    for(const name of ['X-Tubot-Proxy-Key','Cookie','Authorization','Proxy-Authorization','Host','Origin','Referer','CF-Connecting-IP','X-Forwarded-For','Forwarded'])headers.delete(name);
     const destination=new URL(path+incoming.search,config.scrtOrigin);
     let upstream:Response;
     try{
@@ -1117,8 +1156,15 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         else if(upstream.status>=400&&upstream.status<500&&upstream.status!==409){this.ctx.storage.sql.exec("UPDATE events SET state='rejected',payload=NULL,error=? WHERE id=? AND state='forwarding'",`scrt_${upstream.status}`,eventId);}
       }
     }}catch{ /* The durable forwarding record and alarm reconcile an unconfirmed outcome. */ }
-    // Return SCRT's response, including streaming bodies, without consuming or replacing it.
-    return upstream;
+    // Return SCRT's response without letting it set cookies or content types
+    // on our origin: strip Set-Cookie and apply our own security headers.
+    // The body stream passes through untouched (no buffering), preserving SSE.
+    const safeHeaders=new Headers();
+    upstream.headers.forEach((v,k)=>{if(k.toLowerCase()!=='set-cookie')safeHeaders.append(k,v);});
+    for(const [k,v] of Object.entries(SECURITY_HEADERS))safeHeaders.set(k,v);
+    safeHeaders.set('Cache-Control','no-store');
+    const nullBody=upstream.body==null||upstream.status===204||upstream.status===304;
+    return new Response(nullBody?null:upstream.body,{status:upstream.status,statusText:upstream.statusText,headers:safeHeaders});
   }
   // Verify-late executor: prove the sealed turn's transcript concurrently
   // with the agent turn, gating the submit on the proof. First pass overlaps
@@ -1276,7 +1322,9 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   async #rearm():Promise<void>{
     const now=Date.now();
     this.ctx.storage.sql.exec("DELETE FROM events WHERE created_at<? AND state NOT IN ('forwarding','echo_pending','agent_pending','submitted')",now-7*86400000);
-    this.ctx.storage.sql.exec('CREATE TABLE IF NOT EXISTS handoffs(conversation_id TEXT PRIMARY KEY,reason TEXT NOT NULL,created_at INTEGER NOT NULL)');
+    this.#ensureRelaySources();
+    this.ctx.storage.sql.exec('DELETE FROM relay_sources WHERE created_at<?',now-7*86400000);
+    this.#ensureHandoffs();
     this.ctx.storage.sql.exec('DELETE FROM handoffs WHERE created_at<?',now-7*86400000);
     const next=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at) AS due FROM events WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
     const stuck=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at+60000) AS due FROM events WHERE state='echo_inline'").one().due;
@@ -1293,6 +1341,9 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   async #driveRow(config:Registration,row:EventRow,now:number):Promise<void>{
     try{
         if(now-row.created_at>86400000){this.ctx.storage.sql.exec("UPDATE events SET state='needs_attention',payload=NULL,error='retry_deadline' WHERE id=?",row.id);return;}
+        // Revocation pauses the outbox: rows back off by GRANT_CHECK_TTL_MS
+        // (instead of spinning #rearm at 1s) and drain once grant restores.
+        if(!await this.#grantFresh(config)){this.ctx.storage.sql.exec('UPDATE events SET next_at=? WHERE id=?',now+GRANT_CHECK_TTL_MS,row.id);return;}
         if(row.state==='submitted'&&row.request_id){
           const status=await authed(this.env).status(config,row.request_id);
           if(status.state!=='pending'){
@@ -1301,7 +1352,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
           }
         }else{
           if(!row.payload)throw new Error('missing_encrypted_turn');
-          const turn=await open<Turn>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:${row.id}`,row.payload);
+          const turn=await open<Turn>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:${row.id}`,row.payload,this.env.PROXY_ENCRYPTION_KEY_NEXT);
           // Verify-late rows (async accept without transcript proof): prove
           // the transcript here, overlapping the agent turn with the
           // visibility wait. Legacy rows (no sealed reference) were
