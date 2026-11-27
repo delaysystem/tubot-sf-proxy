@@ -41,11 +41,24 @@ export async function seal(secret:string,context:string,value:unknown):Promise<s
   const ciphertext=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:encoder.encode(context)},await key(secret),encoder.encode(JSON.stringify(value))));
   return JSON.stringify({v:1,iv:Array.from(iv),ct:btoa(String.fromCharCode(...ciphertext))});
 }
-export async function open<T>(secret:string,context:string,value:string):Promise<T> {
+export async function open<T>(secret:string,context:string,value:string,nextSecret?:string):Promise<T> {
   const envelope=JSON.parse(value);
   if(envelope.v!==1 || !Array.isArray(envelope.iv) || envelope.iv.length!==12 || typeof envelope.ct!=='string') throw new Error('invalid_proxy_envelope');
-  const plaintext=await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(envelope.iv),additionalData:encoder.encode(context)},await key(secret),Uint8Array.from(atob(envelope.ct),c=>c.charCodeAt(0)));
-  return JSON.parse(new TextDecoder().decode(plaintext));
+  // Rotation: seal() always uses the current key; open() falls back to the
+  // previous key (PROXY_ENCRYPTION_KEY_NEXT) so rows sealed before rotation
+  // keep decrypting. Rotate by putting the old key as _NEXT, then the new
+  // key as current; remove _NEXT once all rows have rolled (visitors 8h,
+  // events 7d retention). Malformed envelopes throw before any key use.
+  const attempt=async (s:string):Promise<T>=>{
+    const plaintext=await crypto.subtle.decrypt({name:'AES-GCM',iv:new Uint8Array(envelope.iv),additionalData:encoder.encode(context)},await key(s),Uint8Array.from(atob(envelope.ct),c=>c.charCodeAt(0)));
+    return JSON.parse(new TextDecoder().decode(plaintext));
+  };
+  try{
+    return await attempt(secret);
+  }catch(first){
+    if(!nextSecret)throw first;
+    return await attempt(nextSecret);
+  }
 }
 export async function boundedBody(request:Request,max=65536):Promise<string> {
   if(Number(request.headers.get('Content-Length')||0)>max) throw new Error('body_too_large');

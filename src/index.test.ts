@@ -1313,14 +1313,15 @@ describe("autonomous /browser/sync turn discovery", () => {
     expect(s.turns.length).toBe(1);
   });
 
-  test("accepts Referer origin when Origin header is omitted by LWS iframe, but rejects mismatched explicit Origin", async () => {
+  test("requires explicit Origin (no Referer fallback) and rejects mismatched explicit Origin", async () => {
     const s = await setup({ reg: agentReg });
     const refererOnly = await s.stub.fetch(new Request(`https://proxy/p/${s.reg.id}/browser/session`, {
       method: "POST",
       headers: { Referer: `${ORIGIN}/ESWNuMessageWeb/`, "Content-Type": "application/json" },
       body: "{}",
     }));
-    expect(refererOnly.status).toBe(200);
+    expect(refererOnly.status).toBe(403);
+    expect(((await refererOnly.json()) as Record<string, unknown>).error).toBe("origin_forbidden");
     const mismatchedOrigin = await s.stub.fetch(new Request(`https://proxy/p/${s.reg.id}/browser/session`, {
       method: "POST",
       headers: { Origin: "https://evil.example", Referer: `${ORIGIN}/ESWNuMessageWeb/`, "Content-Type": "application/json" },
@@ -1511,7 +1512,7 @@ describe("browser origins allow-list + relay source", () => {
     const refererOnly = await s.stub.fetch(new Request(`https://proxy/p/${s.reg.id}/browser/session`, {
       method: "POST", headers: { Referer: `${VF_ORIGIN}/apex/ESWPage123`, "Content-Type": "application/json" }, body: "{}",
     }));
-    expect(refererOnly.status).toBe(200);
+    expect(refererOnly.status).toBe(403);
   });
 
   test("rejects non-listed origins with exact matching only (no wildcards, no substrings)", async () => {
