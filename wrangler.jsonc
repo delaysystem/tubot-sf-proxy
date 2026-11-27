@@ -1,14 +1,14 @@
 {
   "$schema":"node_modules/wrangler/config-schema.json",
   "name":"tubot-sf-proxy",
+  "account_id": "3b27bbae23636a0e40eff144e12d7317",
   "main":"src/index.ts",
   "compatibility_date":"2026-10-06",
-  "workers_dev":false,
+  "workers_dev":true,
   "migrations":[{"tag":"v1","new_sqlite_classes":["MyDurableObject"]},{"tag":"v2","new_sqlite_classes":["ProxyRegistration"]}],
   "durable_objects":{"bindings":[{"name":"REGISTRATIONS","class_name":"ProxyRegistration"}]},
   "services":[{"binding":"SF_BROKER","service":"tubot-sf-auth","entrypoint":"MessagingProxyBroker"},{"binding":"AGENTCODE","service":"agentcode","entrypoint":"AgentTurnBroker"}],
-  "vars":{"PROXY_PUBLIC_ORIGIN":"https://proxy.tubot.lat"},
-  "routes": [{"pattern": "proxy.tubot.lat", "custom_domain": true}],
+  "vars":{"PROXY_PUBLIC_ORIGIN":"https://tubot-sf-proxy.delaysystem.workers.dev"},
   "observability":{"enabled":true,
     // Billing: automatic invocation logs + traces bill per persisted event
     // (Oct 2026: ~21M events ≈ $0.72). App console logs still persist.
@@ -16,10 +16,10 @@
   "upload_source_maps":true,
   "env":{"staging":{
     "name":"tubot-sf-proxy-staging",
-    "workers_dev":false,
+    "workers_dev":true,
     "durable_objects":{"bindings":[{"name":"REGISTRATIONS","class_name":"ProxyRegistration"}]},
     "services":[{"binding":"SF_BROKER","service":"tubot-sf-auth-staging","entrypoint":"MessagingProxyBroker"},{"binding":"AGENTCODE","service":"agentcode-gateway-staging","entrypoint":"AgentTurnBroker"}],
-    "vars":{"PROXY_PUBLIC_ORIGIN":"https://proxy-staging.tubot.lat",
+    "vars":{"PROXY_PUBLIC_ORIGIN":"https://tubot-sf-proxy-staging.delaysystem.workers.dev",
       // Staging-only: release chat turns right after verify+handoff pass;
       // the alarm executor runs the agent turn async. Production keeps the
       // held inline path until staging proves out (owner-approved 202-async).
