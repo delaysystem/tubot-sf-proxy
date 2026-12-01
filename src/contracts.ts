@@ -140,6 +140,28 @@ export function validSessionHandoffState(v: unknown): v is SessionHandoffState {
 export const validAgentName = (v: unknown): v is string =>
   typeof v === 'string' && v.trim().length >= 1 && v.length <= 160;
 export const AGENT_TEXT_MAX = 4096;
+
+// Agent-only result shaping, shared by the inline executor and the durable
+// alarm. Accepts only the agreed result shape so agent internals can never
+// leak into responses or storage; null means invalid (retry, never submit).
+// Blank replies are rejected: Salesforce drops them silently (success +
+// requestId, nothing renders), so the turn must retry with a real reply
+// instead of parking a phantom submit.
+export const shapeAgentResult=(turn:unknown):{handoff:true;spans:Record<string,number|string>}|{released:true;spans:Record<string,number|string>}|{handoff:false;reply:string;spans:Record<string,number|string>}|null=>{
+  const shaped=(turn&&typeof turn==='object'?turn:{}) as Partial<AgentTurnResult>;
+  const spans:Record<string,number|string>={};
+  if(shaped.spans&&typeof shaped.spans==='object'&&!Array.isArray(shaped.spans))
+    for(const [k,v] of Object.entries(shaped.spans)){
+      if(Object.keys(spans).length>=8)break;
+      if(typeof v==='number'&&Number.isFinite(v)&&/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(k))spans[k]=v;
+      else if((k==='provider'||k==='model')&&typeof v==='string'&&v.length>0&&v.length<=96&&/^[A-Za-z0-9_.:@/-]+$/.test(v))spans[k]=v;
+    }
+  if(shaped.handoff===true)return {handoff:true as const,spans};
+  if((shaped as {released?:unknown}).released===true)return {released:true as const,spans};
+  const shapedReply=typeof shaped.reply==='string'?shaped.reply:'';
+  if(!shapedReply.length||!shapedReply.trim().length||shapedReply.length>AGENT_TEXT_MAX)return null;
+  return {handoff:false as const,reply:shapedReply,spans};
+};
 export function validAgentTurn(turn: AgentTurn): boolean {
   return !!turn && typeof turn.conversationId === 'string' && turn.conversationId.length >= 1
     && typeof turn.text === 'string' && turn.text.length >= 1 && turn.text.length <= AGENT_TEXT_MAX

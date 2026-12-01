@@ -1,7 +1,7 @@
 import {DurableObject,WorkerEntrypoint} from 'cloudflare:workers';
 import {Server} from 'partyserver';
 import type {Connection,WSMessage} from 'partyserver';
-import {validScope,validConfig,validSessionHandoffState,AGENT_TEXT_MAX,type TenantScope,type ProxyConfig,type Registration,type Broker,type AgentService,type AgentTurnResult} from './contracts';
+import {validScope,validConfig,validSessionHandoffState,AGENT_TEXT_MAX,shapeAgentResult,type TenantScope,type ProxyConfig,type Registration,type Broker,type AgentService,type AgentTurnResult} from './contracts';
 import {digest,equalDigest,seal,open,boundedBody} from './crypto';
 import {ipLimitForEndpoint,normalizeClientIp,rateMinute} from './rate-limit';
 import {signedBroker} from './rpc-sign';
@@ -175,26 +175,7 @@ const reply=(error:string,status:number)=>Response.json({error},{status,headers:
 const GRANT_CHECK_TTL_MS=300000;
 const sameScope=(a:TenantScope,b:TenantScope)=>a.teamId===b.teamId&&a.orgId===b.orgId&&a.channelId===b.channelId;
 const authed=(env:ProxyEnv)=>signedBroker(env.SF_BROKER,env.SF_AUTH_CALLER_KEY);
-// Agent-only result shaping, shared by the inline executor and the durable
-// alarm. Accepts only the agreed result shape so agent internals can never
-// leak into responses or storage; null means invalid (retry, never submit).
-const shapeAgentResult=(turn:unknown):{handoff:true;spans:Record<string,number|string>}|{released:true;spans:Record<string,number|string>}|{handoff:false;reply:string;spans:Record<string,number|string>}|null=>{
-  const shaped=(turn&&typeof turn==='object'?turn:{}) as Partial<AgentTurnResult>;
-  const spans:Record<string,number|string>={};
-  if(shaped.spans&&typeof shaped.spans==='object'&&!Array.isArray(shaped.spans))
-    for(const [k,v] of Object.entries(shaped.spans)){
-      if(Object.keys(spans).length>=8)break;
-      // Numeric attribution passes through; the winning-rung ids ride as two
-      // allowlisted short strings so fallback wins stay visible in accepts.
-      if(typeof v==='number'&&Number.isFinite(v)&&/^[A-Za-z][A-Za-z0-9_]{0,31}$/.test(k))spans[k]=v;
-      else if((k==='provider'||k==='model')&&typeof v==='string'&&v.length>0&&v.length<=96&&/^[A-Za-z0-9_.:@/-]+$/.test(v))spans[k]=v;
-    }
-  if(shaped.handoff===true)return {handoff:true as const,spans};
-  if((shaped as {released?:unknown}).released===true)return {released:true as const,spans};
-  const shapedReply=typeof shaped.reply==='string'?shaped.reply:'';
-  if(!shapedReply.length||shapedReply.length>AGENT_TEXT_MAX)return null;
-  return {handoff:false as const,reply:shapedReply,spans};
-};
+// Agent-only result shaping lives in contracts (pure, unit-tested).
 // B4 proxy outbox budget guard. The alarm used to retry every failed agent
 // turn until the 24h deadline; a deterministically-failing turn (live proof:
 // 8 identical LINKED_BINDING_OR_DEFAULT_INVALID:ContactId retries in
@@ -281,7 +262,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
   async #grantFresh(config:Registration):Promise<boolean>{
     const now=Date.now();
     if(this.#grantOk&&now-this.#grantCheckedAt<GRANT_CHECK_TTL_MS)return true;
-    try{await authed(this.env).authorize(config);}catch{this.#grantOk=false;this.#grantCheckedAt=now;return false;}
+    try{await authed(this.env).authorize(config);}catch(e){this.#grantOk=false;this.#grantCheckedAt=now;console.warn(JSON.stringify({event:'grant_check_failed',route:config.id,error:String((e as Error)?.message??e).slice(0,160)}));return false;}
     this.#grantOk=true;this.#grantCheckedAt=now;return true;
   }
   // Accept-side handoff verdict cache (async paths only — the alarm executor
@@ -531,14 +512,14 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     // Require explicit Origin header (CORS preflight + fetch send Origin). No Referer fallback:
     // Referer is client-controllable and spoofable via fetch from attacker origin with Referrer-Policy none.
     const origin=rawOrigin!==null?rawOrigin.trim():null;
-    if(origin===null)return reply('origin_forbidden',403);
+    if(origin===null){console.warn(JSON.stringify({event:'origin_forbidden',route:config.id,got:null}));return reply('origin_forbidden',403);}
     // Exact-match allow-set: the Experience site origin plus the deployment's
     // VF test-page origin for V1 snippet POSTs. Registrations stored before
     // origins existed fall back to the canonical primary, unchanged.
     const allowedOrigins=(config.browser.origins&&config.browser.origins.length?config.browser.origins:[config.browser.origin]);
     // Allowlist may contain https:// or bare host; normalize to origin form and compare exactly
     const allowedSet=new Set(allowedOrigins.map(o=>{try{return o.startsWith('https://')?o:o.startsWith('http')?o:`https://${o}`;}catch{return o;}}));
-    if(!allowedSet.has(origin))return reply('origin_forbidden',403);
+    if(!allowedSet.has(origin)){console.warn(JSON.stringify({event:'origin_forbidden',route:config.id,got:origin.slice(0,80)}));return reply('origin_forbidden',403);}
     const cors={'Access-Control-Allow-Origin':origin,'Access-Control-Allow-Credentials':'true','Vary':'Origin','Cache-Control':'no-store','Content-Security-Policy':'frame-ancestors none','Strict-Transport-Security':'max-age=31536000; includeSubDomains; preload','X-Content-Type-Options':'nosniff','Cross-Origin-Resource-Policy':'same-origin','Referrer-Policy':'same-origin','X-Frame-Options':'DENY'};
     const result=(body:unknown,status=200,headers:Record<string,string>={})=>Response.json(body,{status,headers:{...cors,...headers}});
     const path=new URL(request.url).pathname.slice(`/p/${config.id}/browser`.length);
@@ -564,6 +545,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     if(path==='/session'){
       if(Object.keys(body).some(k=>k!=='newConversation'&&k!=='clientVersion')||(body.newConversation!==undefined&&typeof body.newConversation!=='boolean')||(body.clientVersion!==undefined&&(typeof body.clientVersion!=='string'||!clientVersion.test(body.clientVersion))))return result({error:'invalid_session_request'},400);
       let sessionCookie=cookie;
+      let isNew=false;
       if(!visitor||body.newConversation===true){
         if(sql.exec<{count:number}>('SELECT COUNT(*) AS count FROM visitors WHERE expires_at>?',now).one().count>=1000)return result({error:'visitor_capacity'},503);
         sessionCookie=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
@@ -571,8 +553,10 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         const reference=Array.from(crypto.getRandomValues(new Uint8Array(32)),b=>b.toString(16).padStart(2,'0')).join('');
         visitor={token_hash:tokenHash,reference:await seal(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${tokenHash}`,{reference}),conversation_id:null,created_at:now,expires_at:now+VISITOR_IDLE_TTL_MS};
         sql.exec('INSERT INTO visitors(token_hash,reference,created_at,expires_at) VALUES(?,?,?,?)',visitor.token_hash,visitor.reference,now,visitor.expires_at);
+        isNew=true;
       }
-      const expires=Math.min(now+VISITOR_IDLE_TTL_MS,visitor.created_at+VISITOR_MAX_AGE_MS);sql.exec('UPDATE visitors SET expires_at=? WHERE token_hash=?',expires,visitor.token_hash);
+      const expires=Math.min(now+VISITOR_IDLE_TTL_MS,visitor.created_at+VISITOR_MAX_AGE_MS);
+      if(!isNew)sql.exec('UPDATE visitors SET expires_at=? WHERE token_hash=?',expires,visitor.token_hash);
       const {reference}=await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference,this.env.PROXY_ENCRYPTION_KEY_NEXT);
       // LWR cross-site requires SameSite=None; Secure; Partitioned (Strict breaks iframe)
       return result({reference,visitorToken:sessionCookie,expiresAt:expires,parameterName:'echoVisitorRef'},200,{'Set-Cookie':`__Secure-tubot-echo=${sessionCookie}; Path=/p/${config.id}/browser; Max-Age=${Math.floor((expires-now)/1000)}; HttpOnly; Secure; SameSite=None; Partitioned`});
@@ -636,7 +620,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
         if(existing&&existing.state!=='echo_inline')return 'existing';
         if(!existing&&sql.exec<{count:number}>("SELECT COUNT(*) AS count FROM events WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')").one().count>=1000)return 'full';
         knownConv=sql.exec('SELECT 1 FROM visitors WHERE conversation_id=? LIMIT 1',convId).toArray().length>0;
-        sql.exec('UPDATE visitors SET conversation_id=? WHERE token_hash=?',convId,visitor.token_hash);
+        if(active.conversation_id!==convId)sql.exec('UPDATE visitors SET conversation_id=? WHERE token_hash=?',convId,visitor.token_hash);
         if(!existing){sql.exec("INSERT INTO events(id,fingerprint,state,payload,next_at,created_at) VALUES(?,?,'echo_inline',?,?,?)",id,fingerprint,payload,Date.now(),Date.now());sql.exec('INSERT OR IGNORE INTO relay_sources(event_id,source,created_at) VALUES(?,?,?)',id,relaySource,Date.now());}
         return 'created';
       });
@@ -675,9 +659,12 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     try{
       reference=(await open<{reference:string}>(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:visitor:${visitor.token_hash}`,visitor.reference,this.env.PROXY_ENCRYPTION_KEY_NEXT)).reference;
     }catch{return result({error:'verification_unavailable'},503);}
-    if((await this.#config())?.disabled)return result({error:'proxy_revoked'},403);
-    if(pinMismatch&&!(await this.#adoptConversation(config,visitor,reference,body.conversationId,body.messageId,body.text)))
-      return result({error:'conversation_forbidden'},403);
+    if((await this.#config())?.disabled){console.warn(JSON.stringify({event:'echo_forbidden',reason:'proxy_revoked',route:config.id}));return result({error:'proxy_revoked'},403);}
+    if(pinMismatch){
+      const adopted=await this.#adoptConversation(config,visitor,reference,body.conversationId,body.messageId,body.text);
+      console.warn(JSON.stringify({event:'echo_adopt',adopted,route:config.id,from:String(visitor.conversation_id||visitor.agent_session||'').slice(0,8),to:String(body.conversationId).slice(0,8)}));
+      if(!adopted)return result({error:'conversation_forbidden'},403);
+    }
     const id=await digest(`${config.id}\n${body.conversationId}\n${body.messageId}`);const fingerprint=await digest(JSON.stringify({conversationId:body.conversationId,messageId:body.messageId,text:body.text}));
     const late=asyncAccept(this.env)&&verifyLate(this.env);
     const payload=await seal(this.env.PROXY_ENCRYPTION_KEY,`${config.id}:${id}`,{conversationId:body.conversationId,messageId:body.messageId,text:body.text,channelId:config.channelId,orgId:config.orgId,...(linked?{linked}:{}),...(late?{reference,verifyLate:true as const}:{})});
@@ -693,7 +680,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       if(existing&&existing.state!=='echo_inline')return 'existing';
       if(!existing&&sql.exec<{count:number}>("SELECT COUNT(*) AS count FROM events WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')").one().count>=1000)return 'full';
       knownConv=sql.exec('SELECT 1 FROM visitors WHERE conversation_id=? LIMIT 1',body.conversationId).toArray().length>0;
-      sql.exec('UPDATE visitors SET conversation_id=? WHERE token_hash=?',body.conversationId,visitor.token_hash);
+      if(active.conversation_id!==body.conversationId)sql.exec('UPDATE visitors SET conversation_id=? WHERE token_hash=?',body.conversationId,visitor.token_hash);
       // echo_inline rows are adopted, never duplicated: a crash between insert
       // and resolve leaves the row behind, and the client's retry re-enters here.
       // The relay mark rides the fresh insert (like /sync) so direct snippet
@@ -727,7 +714,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
       if(!browser||typeof broker.browserTurn!=='function')return false;
       const verdict=await broker.browserTurn(config,browser,{reference,conversationId,messageId,text});
       const code=typeof verdict==='string'?verdict:(verdict&&typeof (verdict as {code?:unknown}).code==='string'?(verdict as {code:string}).code:'');
-      if(code!=='verified')return false;
+      if(code!=='verified'){console.warn(JSON.stringify({event:'echo_adopt_verdict',code:code.slice(0,40),route:config.id,to:String(conversationId).slice(0,8)}));return false;}
       this.ctx.storage.sql.exec('UPDATE visitors SET conversation_id=NULL,agent_session=NULL WHERE token_hash=?',visitor.token_hash);
       console.log(JSON.stringify({event:'browser_conversation_adopted',from:String(visitor.conversation_id||'').slice(0,8),to:conversationId.slice(0,8)}));
       return true;
@@ -1301,10 +1288,12 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     if('handoff' in agentResult&&agentResult.handoff){
       sql.exec("UPDATE events SET state='handed_off',payload=NULL,error=NULL WHERE id=?",row.id);
       await this.#latchHandoff(turn.conversationId,'agent_verdict');
+      console.warn(JSON.stringify({event:'late_turn_outcome',outcome:'handoff',requestKey:row.id}));
       return;
     }
     if('released' in agentResult&&agentResult.released){
       sql.exec("UPDATE events SET state='released',payload=NULL,error=NULL WHERE id=?",row.id);
+      console.warn(JSON.stringify({event:'late_turn_outcome',outcome:'released',requestKey:row.id}));
       return;
     }
     if(flowRoute){try{await flowRoute;}catch{/* echo() re-resolves on miss */}}
@@ -1312,6 +1301,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     const result=await broker.echo(config,config.action,{conversationId:turn.conversationId,text:(agentResult as {reply:string}).reply,requestKey:row.id,
       channelId:turn.channelId??config.channelId,orgId:turn.orgId??config.orgId,...(recipient?{recipient}:{})});
     if(!result||!/^[A-Za-z0-9]{15,18}$/.test(result.requestId||''))throw new Error('agent_submit_unconfirmed');
+    console.warn(JSON.stringify({event:'late_turn_outcome',outcome:'submitted',requestKey:row.id,submitId:String(result.requestId).slice(0,15),textLen:(agentResult as {reply:string}).reply.length,textHead:(agentResult as {reply:string}).reply.slice(0,120)}));
     sql.exec("UPDATE events SET state='submitted',request_id=?,next_at=?,error=NULL WHERE id=?",result.requestId,Date.now()+2000,row.id);
     const tSubmit=Date.now();
     // Executor markers for latency attribution (clients ignore the frame).
@@ -1342,7 +1332,8 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
     const next=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at) AS due FROM events WHERE state IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
     const stuck=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(next_at) AS due FROM events WHERE state='echo_inline'").one().due;
     const oldestDone=this.ctx.storage.sql.exec<{due:number|null}>("SELECT MIN(created_at) AS due FROM events WHERE state NOT IN ('forwarding','echo_pending','agent_pending','submitted')").one().due;
-    const deadline=Math.min(next??Infinity,stuck!==null?stuck+60000:Infinity,oldestDone!==null?oldestDone+604800000:Infinity);
+    const retentionDeadline=oldestDone!==null?Math.max(oldestDone+604800000,this.#lastRetentionSweepAt+3600000):Infinity;
+    const deadline=Math.min(next??Infinity,stuck!==null?stuck+60000:Infinity,retentionDeadline);
     if(Number.isFinite(deadline))await this.ctx.storage.setAlarm(Math.max(Date.now()+1000,deadline));
   }
   // Single-row executor: deadline, submitted-status poll, verify-late /
@@ -1418,6 +1409,7 @@ export class ProxyRegistration extends Server<ProxyEnv&Cloudflare.Env> {
           await this.#pushToConversation(turn.conversationId,{type:'progress',requestKey:row.id,
             tAccept:row.created_at,tAgentStart,tAgentDone,tSubmit});
           this.ctx.storage.sql.exec('UPDATE visitors SET agent_session=? WHERE conversation_id=? AND (agent_session IS NULL OR agent_session<>?)',turn.conversationId,turn.conversationId,turn.conversationId);
+          return;
         }
         const pollBackoffMs=Math.min(60000,2000*Math.pow(2,Math.min(5,row.attempts)));
         this.ctx.storage.sql.exec('UPDATE events SET attempts=attempts+1,next_at=? WHERE id=?',Date.now()+pollBackoffMs,row.id);
